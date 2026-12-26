@@ -1,113 +1,60 @@
-# file: src/visualize.py
+"""Plot training feature importance and the held-out precision-recall curve."""
 
-import pandas as pd
-import numpy as np
-import joblib
 import os
+
 import matplotlib.pyplot as plt
-from sklearn.metrics import precision_recall_curve, auc
-from data_processing import create_features 
+import numpy as np
+import pandas as pd
+from sklearn.metrics import auc, precision_recall_curve
+
 import config
+from reporting import load_predictions
 
-def plot_feature_importance(model, feature_names, save_path):
-    """Creates and saves the feature importance plot."""
-    print("--> Generating Feature Importance plot...")
-    
-    importances = pd.DataFrame({
-        'feature': feature_names,
-        'importance': model.feature_importances_
-    }).sort_values('importance', ascending=False)
 
-    top_20 = importances.head(20)
+def plot_feature_importance(model, save_path):
+    importance = pd.Series(model.feature_importances_, index=model.feature_names_in_)
+    top = importance[importance > 0].nlargest(20)
+    fig, ax = plt.subplots(figsize=(10, max(4, 0.4 * len(top) + 1.5)))
+    bars = ax.barh(top.index, top.values, color='cornflowerblue')
+    ax.bar_label(bars, fmt='%.3f', padding=4)
+    ax.margins(x=0.12)
+    ax.invert_yaxis()
+    title = 'Top 20 features' if (importance > 0).sum() > 20 else 'Features with nonzero importance'
+    ax.set(title=f'{title} in the training sample', xlabel='Relative importance')
+    fig.tight_layout()
+    fig.savefig(save_path)
+    plt.close(fig)
 
-    plt.figure(figsize=(12, 10))
-    plt.barh(top_20['feature'], top_20['importance'], color='cornflowerblue')
-    plt.xlabel('Feature Importance (F-score)')
-    plt.ylabel('Features')
-    plt.title('Top 20 Feature Importances')
-    plt.gca().invert_yaxis()
-    plt.tight_layout()
-    
-    plt.savefig(save_path)
-    print(f"    Feature Importance plot saved to: {save_path}")
+
+def threshold_index(precision, target=0.60):
+    # The last point has recall zero and no corresponding decision threshold.
+    candidates = np.flatnonzero(precision[:-1] >= target)
+    return int(candidates[0]) if candidates.size else None
+
 
 def plot_pr_curve(true_labels, probabilities, save_path):
-    """Creates and saves the Precision-Recall curve."""
-    print("--> Generating Precision-Recall curve...")
-
     precision, recall, thresholds = precision_recall_curve(true_labels, probabilities)
-    pr_auc = auc(recall, precision)
+    fig, ax = plt.subplots(figsize=(9, 6))
+    ax.plot(recall, precision, color='dodgerblue', lw=2,
+            label=f'PR curve (trapezoidal area {auc(recall, precision):.2f})')
+    idx = threshold_index(precision)
+    if idx is not None:
+        ax.plot(recall[idx], precision[idx], 'ro', label=f'Example threshold {thresholds[idx]:.3f}')
+    ax.set(xlabel='Recall', ylabel='Precision', ylim=(0, 1.05),
+           title=f'Precision and recall on held-out reports (n={len(true_labels)})')
+    ax.grid(alpha=0.3)
+    ax.legend(loc='lower left')
+    fig.tight_layout()
+    fig.savefig(save_path)
+    plt.close(fig)
 
-    plt.figure(figsize=(12, 8))
-    plt.plot(recall, precision, color='dodgerblue', lw=2.5, label=f'PR Curve (AUC = {pr_auc:0.2f})')
-    plt.xlabel('Recall (How many actual defaulters did we find?)', fontsize=14)
-    plt.ylabel('Precision (How accurate are our predictions?)', fontsize=14)
-    plt.title('Precision-Recall Curve', fontsize=18)
-    plt.legend(loc="lower left")
-    plt.grid(True)
-    
-    # Annotate a reference point
-    try:
-        target_precision = 0.60
-        idx = np.min(np.where(precision >= target_precision))
-        threshold_value = thresholds[idx-1] if idx > 0 else thresholds[0]
-        plt.plot(recall[idx], precision[idx], 'ro', markersize=8, label=f'Example Threshold ≈ {threshold_value:.2f}')
-        plt.text(recall[idx], precision[idx] - 0.05, 
-                 f'Precision: {precision[idx]:.2f}\nRecall: {recall[idx]:.2f}',
-                 ha='center', va='top', fontsize=12, color='red',
-                 bbox=dict(boxstyle="round,pad=0.3", fc="ivory", alpha=0.8))
-    except (ValueError, IndexError):
-        print("    Could not find an example point for annotation automatically.")
-
-    plt.savefig(save_path)
-    print(f"    Precision-Recall curve saved to: {save_path}")
 
 def main():
-    """Main function to run the visualization pipeline."""
-    print("\n======== STARTING VISUALIZATION PIPELINE ========")
-    try:
-        with open(config.TRAINING_COLUMNS_PATH, 'r') as f:
-            training_columns = [line.strip() for line in f]
-        model = joblib.load(config.XGB_MODEL_SAVE_PATH)
-        df_eval = pd.read_csv(config.SAMPLE_DATA_PATH)
-    except FileNotFoundError:
-        print("ERROR: Model or data files not found. Please run train.py first.")
-        return
+    model, labels, probabilities = load_predictions()
+    plot_feature_importance(model, os.path.join(config.IMAGES_DIR, 'feature_importance.png'))
+    plot_pr_curve(labels, probabilities, os.path.join(config.IMAGES_DIR, 'precision_recall_curve.png'))
+    print(f"Saved plots for {len(labels)} held-out reports to {config.IMAGES_DIR}")
 
-    # Set font for plotting
-    try:
-        plt.rcParams['font.sans-serif'] = ['Helvetica']
-        plt.rcParams['axes.unicode_minus'] = False
-    except:
-        print("Warning: Font 'Helvetica' not found. Using default.")
-
-    # --- 1. Generate Feature Importance Plot ---
-    plot_feature_importance(
-        model=model, 
-        feature_names=training_columns, 
-        save_path=os.path.join(config.IMAGES_DIR, 'feature_importance.png')
-    )
-
-    # --- 2. Generate Precision-Recall Curve ---
-    # We need to re-create the test set to get true labels and probabilities
-    df_eval_featured = create_features(df_eval.copy())
-    true_labels = df_eval_featured[config.TARGET_COL]
-    
-    cols_to_drop = [
-        config.TARGET_COL, config.COMPANY_ID_COL, 'year', 'month', 
-        'default_year', 'default_month', 'report_period'
-    ]
-    X_eval = df_eval_featured.drop(columns=cols_to_drop, errors='ignore')
-    X_test = X_eval.reindex(columns=training_columns, fill_value=0)
-    probabilities = model.predict_proba(X_test)[:, 1]
-
-    plot_pr_curve(
-        true_labels=true_labels, 
-        probabilities=probabilities, 
-        save_path=os.path.join(config.IMAGES_DIR, 'precision_recall_curve.png')
-    )
-    
-    print("\n======== VISUALIZATION PIPELINE FINISHED ========")
 
 if __name__ == '__main__':
     main()
