@@ -24,3 +24,5 @@ check_headers.py
 
 # IDE-specific files
 .vscode/
+.venv/
+.ruff_cache/
